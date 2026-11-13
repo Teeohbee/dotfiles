@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Claude Code status line - Monokai Pro edition
 #
-# Segments (in order): working dir | git branch/dirty | model | context gauge | 5h window gauge
+# Segments (in order): working dir | git branch/dirty | model | context gauge | 5h window gauge | commits per day
 # Reads the status line JSON from stdin. Requires: bash, jq, git, awk.
 
 input=$(cat)
@@ -230,6 +230,86 @@ if [ -n "$win_used" ]; then
   window_segment="${DIM}5H${RESET} $(braille_bar "$win_used" "$GAUGE_CELLS" usage) ${wl}${win_used}%${RESET}"
 fi
 
+# ---- 6. Commits per day -----------------------------------------------------
+# Your pushed, non-merge commits, one count per day for the last SPARK_DAYS days,
+# oldest first (today last), scaled to the busiest day. Counts every repo by default;
+# set STATUSLINE_COMMITS_ORG (e.g. in ~/.claude/settings.json "env") to limit it to
+# one GitHub org, and STATUSLINE_COMMITS_REPOS to where your clones live.
+# Approximates Pluralsight Flow by unioning two sources, de-duplicated by SHA:
+#   - GitHub commit search: every repo you can see, but default branches only
+#   - remote-tracking refs of clones in SPARK_REPOS: pushed feature branches
+# The cache is a ledger of "sha date" lines that only drops entries older than the
+# window, so commits survive branch deletion and squash merges (as in Flow). It
+# refreshes in the background every 10 min; renders only read it.
+SPARK_ORG="${STATUSLINE_COMMITS_ORG:-}"
+SPARK_REPOS="${STATUSLINE_COMMITS_REPOS:-$HOME/Projects}"
+SPARK_DAYS=7
+SPARK_DULL=0               # 0 = full-brightness bars, 1 = all rail grey
+commits_segment=""
+cache_dir="${TMPDIR:-/tmp}/claude-statusline"
+cache_file="$cache_dir/commits-${SPARK_ORG:-all}"
+days=""
+for (( i=SPARK_DAYS-1; i>=0; i-- )); do days="$days $(date -v-${i}d +%Y-%m-%d)"; done
+
+spark_refresh() {
+  local since="$1" login git_dir repo tmp="$cache_file.$$"
+  {
+    [ -f "$cache_file" ] && cat "$cache_file"
+    login=$(gh api user -q .login) &&
+      gh search commits --author="$login" ${SPARK_ORG:+--owner="$SPARK_ORG"} --author-date=">=$since" --merge=false \
+        --limit 1000 --json sha,commit -q '.[] | "\(.sha) \(.commit.author.date[:10])"'
+    for git_dir in "$SPARK_REPOS"/*/.git; do
+      repo="${git_dir%/.git}"
+      [ -z "$SPARK_ORG" ] || git -C "$repo" remote get-url origin 2>/dev/null | grep -q "[:/]$SPARK_ORG/" || continue
+      git -C "$repo" --no-optional-locks log --remotes --no-merges --author="$(git -C "$repo" config user.email)" \
+        --since="$since 00:00" --format='%H %ad' --date=format:%Y-%m-%d
+    done
+  } 2>/dev/null | awk -v since="$since" '$2 >= since && !seen[$1]++' > "$tmp" && mv "$tmp" "$cache_file"
+}
+
+if [ -z "$(find "$cache_file" -mmin -10 2>/dev/null)" ]; then
+  mkdir -p "$cache_dir" && touch "$cache_file"   # bump mtime so concurrent renders don't refetch
+  spark_refresh "${days:1:10}" >/dev/null 2>&1 &
+fi
+counts=$(awk -v days="$days" '{ n[$2]++ } END { k=split(days, d, " "); for (i=1; i<=k; i++) printf "%d ", n[d[i]] }' "$cache_file" 2>/dev/null)
+
+if [ -n "$counts" ]; then
+  # Each day is a braille bar (4 heights, scaled to the busiest day) then its count,
+  # coloured along the muted synthwave gradient; zero days sit dim. Today's count is
+  # bold, followed by a trend arrow: today vs the average of the previous days.
+  stops=$(grad_stops synthwave)
+  daily=$(awk -v counts="$counts" -v s="$stops" -v tc="$USE_TRUECOLOR" -v dull="$SPARK_DULL" 'BEGIN{
+    split(s, c); k=split(counts, n, " ");
+    split("⣀ ⣀ ⣤ ⣶ ⣿", glyph, " ");
+    max=0; prev=0;
+    for (i=1; i<=k; i++) { if (n[i]>max) max=n[i]; if (i<k) prev+=n[i] }
+    for (i=1; i<=k; i++) {
+      if (i>1) printf " ";
+      bold = (i==k) ? "\033[1m" : "";
+      if (n[i]==0) {
+        if (tc==1) printf "\033[38;2;100;98;101m%s\033[0m\033[2m%s0\033[0m", glyph[1], bold;
+        else       printf "\033[38;5;241m%s\033[0m\033[2m%s0\033[0m", glyph[1], bold;
+        continue
+      }
+      f=n[i]/max; lvl=int((n[i]*4+max-1)/max);
+      if (tc==1) {
+        if (f<0.5) { t=f/0.5;       r=c[1]+(c[4]-c[1])*t; g=c[2]+(c[5]-c[2])*t; b=c[3]+(c[6]-c[3])*t }
+        else       { t=(f-0.5)/0.5; r=c[4]+(c[7]-c[4])*t; g=c[5]+(c[8]-c[5])*t; b=c[6]+(c[9]-c[6])*t }
+        r=r*(1-dull)+64*dull; g=g*(1-dull)+62*dull; b=b*(1-dull)+65*dull;   # mute toward the rail
+        printf "\033[38;2;%d;%d;%dm%s\033[0m%s%d\033[0m", r, g, b, glyph[lvl+1], bold, n[i]
+      } else printf "\033[38;5;97m%s\033[0m%s%d\033[0m", glyph[lvl+1], bold, n[i]
+    }
+    if (k>1) {
+      if (n[k]*(k-1) >= prev) printf " \033[38;2;169;220;118m▲\033[0m";
+      else                    printf " \033[38;2;255;97;136m▼\033[0m";
+    }
+  }')
+  # Superscript day-count label (7 -> ⁷ᴰ), quieter than the numbers it labels.
+  supers=(⁰ ¹ ² ³ ⁴ ⁵ ⁶ ⁷ ⁸ ⁹); spark_label=""
+  for (( i=0; i<${#SPARK_DAYS}; i++ )); do spark_label="$spark_label${supers[${SPARK_DAYS:$i:1}]}"; done
+  commits_segment="${DIM}${spark_label}ᴰ${RESET} ${daily}"
+fi
+
 # ---- Assemble ---------------------------------------------------------------
 segments=()
 [ -n "$dir_segment" ] && segments+=("$dir_segment")
@@ -237,6 +317,7 @@ segments=()
 [ -n "$model_segment" ] && segments+=("$model_segment")
 [ -n "$context_segment" ] && segments+=("$context_segment")
 [ -n "$window_segment" ] && segments+=("$window_segment")
+[ -n "$commits_segment" ] && segments+=("$commits_segment")
 
 sep="${DIM}${SEPC} ╱ ${RESET}"
 output=""
