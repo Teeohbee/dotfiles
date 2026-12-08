@@ -1,162 +1,151 @@
 #!/usr/bin/env bash
 # Claude Code status line - Monokai Pro edition
 #
-# Segments (in order): working dir | git branch/dirty | model | context gauge | 5h window gauge | commits per day
+# Segments (in order): working dir | git branch | model | context gauge | 5h window gauge | commits per day
 # Reads the status line JSON from stdin. Requires: bash, jq, git, awk.
+# Runs on every refresh, so it avoids subshells: helpers set variables, and each
+# drawn segment is a single awk call.
 
-input=$(cat)
+IFS= read -r -d '' input
 
 # Hand the payload to Barista (session panel) when it's checked out; never slows or breaks this line.
 barista_bridge=~/Projects/barista/hooks/status_bridge.py
 [ -f "$barista_bridge" ] && { printf '%s' "$input" | BARISTA_CLAUDE_PID=$PPID python3 "$barista_bridge" >/dev/null 2>&1 & }
 
 GAUGE_CELLS=10             # width of each braille meter, in cells
+SPARK_DAYS=7               # days shown in the commits-per-day segment
 
 # ---- Colour depth -----------------------------------------------------------
 # Truecolour gives the exact palette; flip USE_TRUECOLOR=0 to force the 256-colour palette.
 USE_TRUECOLOR=1
 case "$COLORTERM" in
-  truecolor|24bit) : ;;                              # explicitly supported
-  "") : ;;                                           # unknown - assume yes
+  ""|truecolor|24bit) ;;                             # explicitly supported, or unknown - assume yes
   *) USE_TRUECOLOR=0 ;;                              # explicitly something lesser
 esac
 
 RESET=$'\033[0m'
 DIM=$'\033[2m'
+BOLD=$'\033[1m'
 
-# fg R G B [C256] -> foreground SGR (truecolour, or the 256 fallback if not).
-fg() {
+# set_foreground NAME R G B C256 -> stores the foreground SGR in NAME
+# (truecolour, or the 256-colour index if not).
+set_foreground() {
   if [ "$USE_TRUECOLOR" = 1 ]; then
-    printf '\033[38;2;%d;%d;%dm' "$1" "$2" "$3"
+    printf -v "$1" '\033[38;2;%d;%d;%dm' "$2" "$3" "$4"
   else
-    printf '\033[38;5;%dm' "${4:-15}"
+    printf -v "$1" '\033[38;5;%dm' "$5"
   fi
 }
 
 # ---- Monokai Pro palette ---------------------------------------------------
-CYAN=$(fg    120 220 232 117)   # working directory
-GREEN=$(fg   169 220 118 150)   # git clean / low usage
-AMBER=$(fg   255 216 102 221)   # git dirty / mid usage
-RED=$(fg     255  97 136 204)   # git conflict / high usage
-PURPLE=$(fg  171 157 242 141)   # model
-GIT_FG=$(fg     120 190 130  108)  # git branch - softer sage, easier on the eye
-SEPC=$(fg    114 112 114 243)   # separator
+set_foreground CYAN    120 220 232  117   # working directory
+set_foreground GREEN   169 220 118  150   # low usage (256-colour gauges)
+set_foreground AMBER   255 216 102  221   # mid usage (256-colour gauges)
+set_foreground RED     255  97 136  204   # high usage (256-colour gauges)
+set_foreground PURPLE  171 157 242  141   # model
+set_foreground GIT_FG  120 190 130  108   # git branch - softer sage, easier on the eye
+set_foreground SEPC    114 112 114  243   # separator
+
+# Gradient stops: "r0 g0 b0  r1 g1 b1  r2 g2 b2" (low / mid / high).
+GRADIENT_CONTEXT="120 220 232  171 157 242  255 97 136"   # cyan -> purple -> red
+GRADIENT_USAGE="169 220 118  255 216 102  255 97 136"     # green -> yellow -> red
+GRADIENT_SYNTHWAVE="170 95 255   255 70 180  255 155 70"  # electric violet -> hot pink -> sunset orange
 
 # ---- Glyphs -----------------------------------------------------------------
-# Braille meter glyphs (literal UTF-8 so they work on macOS bash 3.2).
-B_FULL='⣿'                 # U+28FF, all 8 dots - filled cell
-B_TRACK='⣿'                # empty cell - same glyph, rendered dim
+# Braille meter cell, all 8 dots (literal UTF-8 so it works on macOS bash 3.2).
+# Filled and empty cells are the same glyph; the empty track is drawn dim.
+BRAILLE_CELL='⣿'
 
-# Icons. Nerd Font versions need a patched font; set USE_NERD_FONT=0 to fall back
-# to plain Unicode if they render as tofu boxes. Built via hex bytes for bash 3.2.
+# Icons. Nerd Font versions need a patched font, which iTerm isn't set up with,
+# so iTerm gets plain Unicode instead of tofu boxes.
 USE_NERD_FONT=1
 [ "$TERM_PROGRAM" = "iTerm.app" ] && USE_NERD_FONT=0
 if [ "$USE_NERD_FONT" = 1 ]; then
-  GIT_ICON=$(printf '\xee\x9c\xa5')    # U+E725 nf-dev-git_branch
-  MODEL_ICON=$(printf '\xef\x8b\x9b')  # U+F2DB nf-fa-microchip
+  GIT_ICON=$'\xee\x9c\xa5'     # U+E725 nf-dev-git_branch
+  MODEL_ICON=$'\xef\x8b\x9b'   # U+F2DB nf-fa-microchip
 else
-  GIT_ICON='⎇'                         # U+2387
-  MODEL_ICON='⬢'                       # U+2B22
+  GIT_ICON='⎇'                 # U+2387
+  MODEL_ICON='⬢'               # U+2B22
 fi
 
-# Gradient stops for a scheme: "r0 g0 b0  r1 g1 b1  r2 g2 b2" (low / mid / high).
-grad_stops() {
-  case "$1" in
-    usage)     echo "169 220 118  255 216 102  255 97 136" ;;  # green -> yellow -> red
-    synthwave) echo "170 95 255   255 70 180  255 155 70" ;;  # electric violet -> hot pink -> sunset orange
-    *)         echo "120 220 232  171 157 242  255 97 136" ;;  # cyan -> purple -> red
-  esac
-}
-
-# Gradient colour for a 0-100 percentage. $1=percent, $2=scheme. Prints an SGR.
-# Falls back to the threshold colour in 256-colour mode.
-grad_colour() {
-  local pct="$1" stops
-  if [ "$USE_TRUECOLOR" = 1 ]; then
-    stops=$(grad_stops "$2")
-    awk -v p="$pct" -v s="$stops" 'BEGIN{
-      split(s, c);
-      f=p/100; if(f<0)f=0; if(f>1)f=1;
-      if (f<0.5) { t=f/0.5;       r=c[1]+(c[4]-c[1])*t; g=c[2]+(c[5]-c[2])*t; b=c[3]+(c[6]-c[3])*t }
-      else       { t=(f-0.5)/0.5; r=c[4]+(c[7]-c[4])*t; g=c[5]+(c[8]-c[5])*t; b=c[6]+(c[9]-c[6])*t }
-      printf "\033[38;2;%d;%d;%dm", r, g, b
-    }'
-  else
-    usage_colour "$pct"
-  fi
-}
-
-# Threshold colour for a usage percentage (higher = worse). 256-mode gradient uses this.
-usage_colour() {
-  local u
-  u=$(printf '%.0f' "$1")
-  if [ "$u" -ge 80 ]; then printf '%s' "$RED"
-  elif [ "$u" -ge 50 ]; then printf '%s' "$AMBER"
-  else printf '%s' "$GREEN"; fi
-}
-
-# Render the meter: $1=percent (0-100), $2=cell count, $3=scheme.
-# Truecolour: each filled cell fades along the scheme's gradient by its position
-# (btop-style), so the leading edge's colour signals how full it is. Track is dim.
-braille_bar() {
-  local pct="$1" cells="$2" stops
-  if [ "$USE_TRUECOLOR" = 1 ]; then
-    stops=$(grad_stops "$3")
-    awk -v p="$pct" -v cells="$cells" -v s="$stops" 'BEGIN{
-      split(s, c);
-      if(p<0)p=0; if(p>100)p=100;
-      filled=int(p/100*cells + 0.5);
-      full="'"$B_FULL"'"; track="'"$B_TRACK"'";
-      for (i=0; i<cells; i++) {
-        if (i<filled) {
-          f=(cells>1)?i/(cells-1):0;
-          if (f<0.5) { t=f/0.5;       r=c[1]+(c[4]-c[1])*t; gg=c[2]+(c[5]-c[2])*t; b=c[3]+(c[6]-c[3])*t }
-          else       { t=(f-0.5)/0.5; r=c[4]+(c[7]-c[4])*t; gg=c[5]+(c[8]-c[5])*t; b=c[6]+(c[9]-c[6])*t }
-          printf "\033[38;2;%d;%d;%dm%s", r, gg, b, full;
-        } else {
-          printf "\033[38;2;64;62;65m%s", track;   # dim rail
-        }
-      }
-      printf "\033[0m";
-    }'
-  else
-    local filled i out
-    filled=$(awk -v p="$pct" -v c="$cells" 'BEGIN{ if(p<0)p=0; if(p>100)p=100; printf "%.0f", p/100*c }')
-    out="$(usage_colour "$pct")"
-    for (( i=0; i<cells; i++ )); do
-      if [ "$i" -lt "$filled" ]; then
-        out="${out}${B_FULL}"
-      else
-        [ "$i" -eq "$filled" ] && out="${out}${RESET}${DIM}"
-        out="${out}${B_TRACK}"
-      fi
-    done
-    printf '%s%s' "$out" "$RESET"
-  fi
+# ---- Shared awk helpers, prepended to each awk program ------------------------
+AWK_HELPERS='
+# Truecolour SGR for a fraction (0-1) along a three-stop gradient string.
+function gradient_sgr(fraction, stops,    c, t, r, g, b) {
+  split(stops, c)
+  if (fraction < 0) fraction = 0
+  if (fraction > 1) fraction = 1
+  if (fraction < 0.5) { t = fraction / 0.5;         r = c[1] + (c[4] - c[1]) * t; g = c[2] + (c[5] - c[2]) * t; b = c[3] + (c[6] - c[3]) * t }
+  else                { t = (fraction - 0.5) / 0.5; r = c[4] + (c[7] - c[4]) * t; g = c[5] + (c[8] - c[5]) * t; b = c[6] + (c[9] - c[6]) * t }
+  return sprintf("\033[38;2;%d;%d;%dm", r, g, b)
 }
 
 # Compact token count, matching /context (e.g. 74000 -> 74k, 1200 -> 1.2k).
-fmt_tokens() {
-  awk -v n="$1" 'BEGIN{
-    if (n+0 >= 1000000)   { s=sprintf("%.1f", n/1000000); sub(/\.0$/,"",s); printf "%sm", s }
-    else if (n+0 >= 1000) { s=sprintf("%.1f", n/1000);    sub(/\.0$/,"",s); printf "%sk", s }
-    else                    printf "%d", n
-  }'
+function format_tokens(count,    text) {
+  if (count >= 1000000)   { text = sprintf("%.1f", count / 1000000); sub(/\.0$/, "", text); return text "m" }
+  else if (count >= 1000) { text = sprintf("%.1f", count / 1000);    sub(/\.0$/, "", text); return text "k" }
+  return sprintf("%d", count)
+}
+'
+
+# gauge_segment LABEL PERCENT GRADIENT [TOKENS] -> stores the segment in gauge_text.
+# Draws the dim label, a braille meter and the value: TOKENS when positive (e.g. 74k),
+# otherwise the percentage. A fresh session reports 0 tokens, and a bare "0" reads as
+# broken, whereas "0%" reads as a real (empty) measurement.
+# Truecolour: each filled cell fades along the gradient by its position (btop-style),
+# so the leading edge's colour signals how full it is; the track is a dim rail.
+# 256-colour: one threshold colour (green / amber / red at 50 / 80) for meter and value.
+gauge_segment() {
+  gauge_text=$(awk -v label="$1" -v percent="$2" -v stops="$3" -v tokens="${4:-0}" \
+      -v cells="$GAUGE_CELLS" -v cell="$BRAILLE_CELL" -v truecolor="$USE_TRUECOLOR" \
+      -v green="$GREEN" -v amber="$AMBER" -v red="$RED" -v reset="$RESET" -v dim="$DIM" \
+      "$AWK_HELPERS"'
+    BEGIN {
+      fill_percent = percent
+      if (fill_percent < 0) fill_percent = 0
+      if (fill_percent > 100) fill_percent = 100
+      printf "%s%s%s ", dim, label, reset
+      if (truecolor == 1) {
+        filled = int(fill_percent / 100 * cells + 0.5)
+        for (i = 0; i < cells; i++) {
+          if (i < filled) printf "%s%s", gradient_sgr((cells > 1) ? i / (cells - 1) : 0, stops), cell
+          else            printf "\033[38;2;64;62;65m%s", cell
+        }
+        value_colour = gradient_sgr(percent / 100, stops)
+      } else {
+        filled = sprintf("%.0f", fill_percent / 100 * cells) + 0
+        value_colour = (percent >= 80) ? red : (percent >= 50) ? amber : green
+        printf "%s", value_colour
+        for (i = 0; i < cells; i++) {
+          if (i == filled) printf "%s%s", reset, dim
+          printf "%s", cell
+        }
+      }
+      value = (tokens + 0 > 0) ? format_tokens(tokens) : percent "%"
+      printf "%s %s%s%s", reset, value_colour, value, reset
+    }')
 }
 
 # ---- Parse all fields in a single jq pass -----------------------------------
 # Joined on ASCII Unit Separator (0x1f), NOT tab: tab is IFS-whitespace, so read
 # would collapse empty fields (null values) and shift every var left.
-IFS=$'\x1f' read -r cwd model ctx_used ctx_rem ctx_tok ctx_size win_used < <(
-  printf '%s' "$input" | jq -r '[
+# The last field is the commit segment's days, oldest first, as local calendar
+# dates; stepping the day field at noon and letting mktime normalise it keeps
+# month ends and DST changes right.
+IFS=$'\x1f' read -r cwd model ctx_used ctx_rem ctx_tok ctx_size win_used days < <(
+  jq -r --argjson day_count "$SPARK_DAYS" '[
     .cwd,
     .model.display_name,
     .context_window.used_percentage,
     .context_window.remaining_percentage,
     .context_window.total_input_tokens,
     .context_window.context_window_size,
-    .rate_limits.five_hour.used_percentage
-  ] | map(if . == null then "" else tostring end) | join("")'
+    .rate_limits.five_hour.used_percentage,
+    ((now | localtime) as $today
+      | [range($day_count - 1; -1; -1) as $days_ago
+          | $today | .[2] -= $days_ago | .[3] = 12 | mktime | strftime("%Y-%m-%d")]
+      | join(" "))
+  ] | map(if . == null then "" else tostring end) | join("\u001f")' <<< "$input"
 )
 [ -z "$cwd" ] && cwd="$PWD"
 
@@ -174,7 +163,6 @@ if [ "$part_count" -gt 3 ]; then
 fi
 
 # Dim the parent path, brighten (+bold) the current dir so the eye lands on it.
-BOLD=$'\033[1m'
 leaf="${dir_display##*/}"
 parent="${dir_display%/*}"
 if [ "$parent" = "$dir_display" ]; then
@@ -207,27 +195,17 @@ fi
 
 context_segment=""
 if [ -n "$ctx_used" ]; then
-  ctx_used=$(printf '%.0f' "$ctx_used")
-  lc=$(grad_colour "$ctx_used" context)
-
-  # Label with total tokens used (e.g. 74k). Fall back to a percentage when the
-  # count isn't positive yet - a fresh session reports 0 tokens, and a bare "0"
-  # reads as broken, whereas "0%" reads as a real (empty) measurement.
-  if [ -n "$ctx_tok" ] && [ "$ctx_tok" -gt 0 ] 2>/dev/null; then
-    ctx_label="$(fmt_tokens "$ctx_tok")"
-  else
-    ctx_label="${ctx_used}%"
-  fi
-
-  context_segment="${DIM}CTX${RESET} $(braille_bar "$ctx_used" "$GAUGE_CELLS" context) ${lc}${ctx_label}${RESET}"
+  printf -v ctx_used '%.0f' "$ctx_used"
+  gauge_segment CTX "$ctx_used" "$GRADIENT_CONTEXT" "$ctx_tok"
+  context_segment="$gauge_text"
 fi
 
 # ---- 5. 5-hour rate-limit window usage gauge --------------------------------
 window_segment=""
 if [ -n "$win_used" ]; then
-  win_used=$(printf '%.0f' "$win_used")
-  wl=$(grad_colour "$win_used" usage)
-  window_segment="${DIM}5H${RESET} $(braille_bar "$win_used" "$GAUGE_CELLS" usage) ${wl}${win_used}%${RESET}"
+  printf -v win_used '%.0f' "$win_used"
+  gauge_segment 5H "$win_used" "$GRADIENT_USAGE"
+  window_segment="$gauge_text"
 fi
 
 # ---- 6. Commits per day -----------------------------------------------------
@@ -243,13 +221,9 @@ fi
 # refreshes in the background every 10 min; renders only read it.
 SPARK_ORG="${STATUSLINE_COMMITS_ORG:-}"
 SPARK_REPOS="${STATUSLINE_COMMITS_REPOS:-$HOME/Projects}"
-SPARK_DAYS=7
-SPARK_DULL=0               # 0 = full-brightness bars, 1 = all rail grey
 commits_segment=""
 cache_dir="${TMPDIR:-/tmp}/claude-statusline"
 cache_file="$cache_dir/commits-${SPARK_ORG:-all}"
-days=""
-for (( i=SPARK_DAYS-1; i>=0; i-- )); do days="$days $(date -v-${i}d +%Y-%m-%d)"; done
 
 spark_refresh() {
   local since="$1" login git_dir repo tmp="$cache_file.$$"
@@ -269,41 +243,43 @@ spark_refresh() {
 
 if [ -z "$(find "$cache_file" -mmin -10 2>/dev/null)" ]; then
   mkdir -p "$cache_dir" && touch "$cache_file"   # bump mtime so concurrent renders don't refetch
-  spark_refresh "${days:1:10}" >/dev/null 2>&1 &
+  spark_refresh "${days:0:10}" >/dev/null 2>&1 &
 fi
-counts=$(awk -v days="$days" '{ n[$2]++ } END { k=split(days, d, " "); for (i=1; i<=k; i++) printf "%d ", n[d[i]] }' "$cache_file" 2>/dev/null)
 
-if [ -n "$counts" ]; then
-  # Each day is a braille bar (4 heights, scaled to the busiest day) then its count,
-  # coloured along the muted synthwave gradient; zero days sit dim. Today's count is
-  # bold, followed by a trend arrow: today vs the average of the previous days.
-  stops=$(grad_stops synthwave)
-  daily=$(awk -v counts="$counts" -v s="$stops" -v tc="$USE_TRUECOLOR" -v dull="$SPARK_DULL" 'BEGIN{
-    split(s, c); k=split(counts, n, " ");
-    split("⣀ ⣀ ⣤ ⣶ ⣿", glyph, " ");
-    max=0; prev=0;
-    for (i=1; i<=k; i++) { if (n[i]>max) max=n[i]; if (i<k) prev+=n[i] }
-    for (i=1; i<=k; i++) {
-      if (i>1) printf " ";
-      bold = (i==k) ? "\033[1m" : "";
-      if (n[i]==0) {
-        if (tc==1) printf "\033[38;2;100;98;101m%s\033[0m\033[2m%s0\033[0m", glyph[1], bold;
-        else       printf "\033[38;5;241m%s\033[0m\033[2m%s0\033[0m", glyph[1], bold;
+# Count the cache's commits per day, then draw each day as a braille bar (4 heights,
+# scaled to the busiest day) and its count, coloured along the synthwave gradient;
+# zero days sit dim. Today's count is bold, followed by a trend arrow: today vs the
+# average of the previous days.
+daily=$(awk -v days="$days" -v stops="$GRADIENT_SYNTHWAVE" -v truecolor="$USE_TRUECOLOR" "$AWK_HELPERS"'
+  { commits_on[$2]++ }
+  END {
+    k = split(days, day, " ")
+    split("⣀ ⣤ ⣶ ⣿", glyph, " ")
+    max = 0; previous_total = 0
+    for (i = 1; i <= k; i++) {
+      n[i] = commits_on[day[i]] + 0
+      if (n[i] > max) max = n[i]
+      if (i < k) previous_total += n[i]
+    }
+    for (i = 1; i <= k; i++) {
+      if (i > 1) printf " "
+      bold = (i == k) ? "\033[1m" : ""
+      if (n[i] == 0) {
+        if (truecolor == 1) printf "\033[38;2;100;98;101m%s\033[0m\033[2m%s0\033[0m", glyph[1], bold
+        else                printf "\033[38;5;241m%s\033[0m\033[2m%s0\033[0m", glyph[1], bold
         continue
       }
-      f=n[i]/max; lvl=int((n[i]*4+max-1)/max);
-      if (tc==1) {
-        if (f<0.5) { t=f/0.5;       r=c[1]+(c[4]-c[1])*t; g=c[2]+(c[5]-c[2])*t; b=c[3]+(c[6]-c[3])*t }
-        else       { t=(f-0.5)/0.5; r=c[4]+(c[7]-c[4])*t; g=c[5]+(c[8]-c[5])*t; b=c[6]+(c[9]-c[6])*t }
-        r=r*(1-dull)+64*dull; g=g*(1-dull)+62*dull; b=b*(1-dull)+65*dull;   # mute toward the rail
-        printf "\033[38;2;%d;%d;%dm%s\033[0m%s%d\033[0m", r, g, b, glyph[lvl+1], bold, n[i]
-      } else printf "\033[38;5;97m%s\033[0m%s%d\033[0m", glyph[lvl+1], bold, n[i]
+      level = int((n[i] * 4 + max - 1) / max)
+      if (truecolor == 1) printf "%s%s\033[0m%s%d\033[0m", gradient_sgr(n[i] / max, stops), glyph[level], bold, n[i]
+      else                printf "\033[38;5;97m%s\033[0m%s%d\033[0m", glyph[level], bold, n[i]
     }
-    if (k>1) {
-      if (n[k]*(k-1) >= prev) printf " \033[38;2;169;220;118m▲\033[0m";
-      else                    printf " \033[38;2;255;97;136m▼\033[0m";
+    if (k > 1) {
+      if (n[k] * (k - 1) >= previous_total) printf " \033[38;2;169;220;118m▲\033[0m"
+      else                                  printf " \033[38;2;255;97;136m▼\033[0m"
     }
-  }')
+  }' "$cache_file" 2>/dev/null)
+
+if [ -n "$daily" ]; then
   # Superscript day-count label (7 -> ⁷ᴰ), quieter than the numbers it labels.
   supers=(⁰ ¹ ² ³ ⁴ ⁵ ⁶ ⁷ ⁸ ⁹); spark_label=""
   for (( i=0; i<${#SPARK_DAYS}; i++ )); do spark_label="$spark_label${supers[${SPARK_DAYS:$i:1}]}"; done
@@ -311,22 +287,10 @@ if [ -n "$counts" ]; then
 fi
 
 # ---- Assemble ---------------------------------------------------------------
-segments=()
-[ -n "$dir_segment" ] && segments+=("$dir_segment")
-[ -n "$git_segment" ] && segments+=("$git_segment")
-[ -n "$model_segment" ] && segments+=("$model_segment")
-[ -n "$context_segment" ] && segments+=("$context_segment")
-[ -n "$window_segment" ] && segments+=("$window_segment")
-[ -n "$commits_segment" ] && segments+=("$commits_segment")
-
 sep="${DIM}${SEPC} ╱ ${RESET}"
-output=""
-for i in "${!segments[@]}"; do
-  if [ "$i" -eq 0 ]; then
-    output="${segments[$i]}"
-  else
-    output="${output}${sep}${segments[$i]}"
-  fi
+output="$dir_segment"
+for segment in "$git_segment" "$model_segment" "$context_segment" "$window_segment" "$commits_segment"; do
+  [ -n "$segment" ] && output="${output}${sep}${segment}"
 done
 
 printf '%s\n' "$output"
