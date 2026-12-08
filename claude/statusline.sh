@@ -10,13 +10,13 @@
 # 50%+, red at 80%+), and commits use GitHub's contribution-graph greens.
 #
 # Reads the status line JSON from stdin. Requires: bash, jq, git, awk.
-# Runs on every refresh, so it avoids subshells: helpers set variables instead.
+# Runs on every refresh, so helpers set variables rather than echoing, to avoid subshells.
 
 IFS= read -r -d '' input
 
 # Hand the payload to Barista (session panel) when it's checked out; never slows or breaks this line.
 barista_bridge=~/Projects/barista/hooks/status_bridge.py
-[ -f "$barista_bridge" ] && { printf '%s' "$input" | BARISTA_CLAUDE_PID=$PPID python3 "$barista_bridge" >/dev/null 2>&1 & }
+[ -f "$barista_bridge" ] && { BARISTA_CLAUDE_PID=$PPID python3 "$barista_bridge" <<< "$input" >/dev/null 2>&1 & }
 
 GAUGE_CELLS=10             # width of each braille meter, in cells
 SPARK_DAYS=7               # days shown in the commits-per-day chart
@@ -60,8 +60,8 @@ define_colour WARNING   210 153  34  178   # #d29922 a gauge at 50%+
 define_colour DANGER    248  81  73  203   # #f85149 a gauge at 80%+
 define_colour SUCCESS    63 185  80   71   # #3fb950 commits trending up
 # GitHub's contribution-graph greens, shifted up a step so the quietest days still
-# read at braille size. Level 0 is a day with no commits.
-define_colour COMMITS_0  48  54  61  237
+# read at braille size. A day with no commits sits in the branch block's grey.
+FG_COMMITS_0="$FG_SURFACE_1"
 define_colour COMMITS_1   0 109  50   22
 define_colour COMMITS_2  38 166  65   34
 define_colour COMMITS_3  57 211  83   77
@@ -90,17 +90,19 @@ fi
 # ---- Parse all fields in a single jq pass -----------------------------------
 # Joined on ASCII Unit Separator (0x1f), NOT tab: tab is IFS-whitespace, so read
 # would collapse empty fields (null values) and shift every var left.
-# The last field is the commit chart's days, oldest first, as local calendar
-# dates; stepping the day field at noon and letting mktime normalise it keeps
-# month ends and DST changes right.
-IFS=$'\x1f' read -r cwd model ctx_used ctx_rem ctx_tok ctx_size win_used days < <(
-  jq -r --argjson day_count "$SPARK_DAYS" '[
+# Context used prefers used_percentage, then falls back to 100-remaining, then to
+# tokens/size. The last field is the commit chart's days, oldest first, as local
+# calendar dates; stepping the day field at noon and letting mktime normalise it
+# keeps month ends and DST changes right.
+IFS=$'\x1f' read -r cwd model ctx_used ctx_tok win_used days < <(
+  jq -r --argjson day_count "$SPARK_DAYS" '.context_window as $context | [
     .cwd,
     .model.display_name,
-    .context_window.used_percentage,
-    .context_window.remaining_percentage,
-    .context_window.total_input_tokens,
-    .context_window.context_window_size,
+    ($context.used_percentage
+      // (if $context.remaining_percentage != null then 100 - $context.remaining_percentage else null end)
+      // (if ($context.context_window_size // 0) > 0 and $context.total_input_tokens != null
+          then $context.total_input_tokens / $context.context_window_size * 100 else null end)),
+    $context.total_input_tokens,
     .rate_limits.five_hour.used_percentage,
     ((now | localtime) as $today
       | [range($day_count - 1; -1; -1) as $days_ago
@@ -119,9 +121,10 @@ esac
 
 # ---- Git branch (name only) ----------------------------------------------
 # symbolic-ref reads .git/HEAD directly - no worktree scan, so it stays fast even
-# in huge repos. Detached HEAD falls back to a short SHA; empty if not a repo.
+# in huge repos. It exits 1 on a detached HEAD, which falls back to a short SHA,
+# and 128 outside a repo, which leaves the branch empty without a second git call.
 branch=$(git -C "$cwd" --no-optional-locks symbolic-ref --quiet --short HEAD 2>/dev/null)
-[ -z "$branch" ] && branch=$(git -C "$cwd" --no-optional-locks rev-parse --short HEAD 2>/dev/null)
+[ $? -eq 1 ] && branch=$(git -C "$cwd" --no-optional-locks rev-parse --short HEAD 2>/dev/null)
 
 # ---- Model display name (drop the parenthetical, e.g. "(1M context)") ----
 model="${model% (*}"
@@ -135,11 +138,9 @@ gauge_segment() {
   local label="$1" percent="$2" value="$3" state_colour value_colour filled cell
   [ "$percent" -lt 0 ] && percent=0
   [ "$percent" -gt 100 ] && percent=100
-  if [ "$percent" -ge 80 ]; then state_colour="$FG_DANGER"
-  elif [ "$percent" -ge 50 ]; then state_colour="$FG_WARNING"
-  else state_colour="$FG_CALM"; fi
-  value_colour="$state_colour"
-  [ "$percent" -lt 50 ] && value_colour="$FG_TEXT"
+  if [ "$percent" -ge 80 ]; then state_colour="$FG_DANGER"; value_colour="$FG_DANGER"
+  elif [ "$percent" -ge 50 ]; then state_colour="$FG_WARNING"; value_colour="$FG_WARNING"
+  else state_colour="$FG_CALM"; value_colour="$FG_TEXT"; fi
   filled=$(( (percent * GAUGE_CELLS + 50) / 100 ))
   gauge_text="${FG_SUBTLE}${label} ${state_colour}"
   for (( cell=0; cell<GAUGE_CELLS; cell++ )); do
@@ -152,10 +153,9 @@ gauge_segment() {
 # Compact token count, matching /context (e.g. 74321 -> 74.3k, 74000 -> 74k).
 # format_tokens COUNT -> stores it in token_text.
 format_tokens() {
-  local count="$1" unit="" divisor=1 tenths
-  if [ "$count" -ge 1000000 ]; then unit="m"; divisor=1000000
-  elif [ "$count" -ge 1000 ]; then unit="k"; divisor=1000; fi
-  if [ -z "$unit" ]; then token_text="$count"; return; fi
+  local count="$1" unit="k" divisor=1000 tenths
+  if [ "$count" -lt 1000 ]; then token_text="$count"; return; fi
+  if [ "$count" -ge 1000000 ]; then unit="m"; divisor=1000000; fi
   tenths=$(( (count * 10 + divisor / 2) / divisor ))
   token_text="$(( tenths / 10 ))"
   [ $(( tenths % 10 )) -ne 0 ] && token_text+=".$(( tenths % 10 ))"
@@ -164,13 +164,7 @@ format_tokens() {
 
 gauges=()
 
-# Context window. Prefer used_percentage; fall back to 100-remaining, then to tokens/size.
-if [ -z "$ctx_used" ] && [ -n "$ctx_rem" ]; then
-  ctx_used=$(awk -v r="$ctx_rem" 'BEGIN{printf "%.0f", 100 - r}')
-fi
-if [ -z "$ctx_used" ] && [ -n "$ctx_tok" ] && [ -n "$ctx_size" ]; then
-  ctx_used=$(awk -v u="$ctx_tok" -v s="$ctx_size" 'BEGIN{ if (s+0>0) printf "%.0f", u/s*100 }')
-fi
+# Context window (its percentage, with fallbacks, comes from the jq pass).
 if [ -n "$ctx_used" ]; then
   printf -v ctx_used '%.0f' "$ctx_used"
   # Label with total tokens used (e.g. 74k). Fall back to a percentage when the
@@ -257,10 +251,16 @@ commits_chart=$(awk -v days="$days" \
 [ -n "$commits_chart" ] && gauges+=("${FG_SUBTLE}${SPARK_DAYS}d ${commits_chart}")
 
 # ---- Assemble the blocks ------------------------------------------------------
-# Each block is a background colour name, an ink and its text. Blocks are joined by
-# a powerline arrow drawn in the left block's colour on the right block's background.
-block_colours=(); block_inks=(); block_texts=()
-add_block() { block_colours+=("$1"); block_inks+=("$2"); block_texts+=("$3"); }
+# add_block COLOUR INK TEXT appends a block to output. Blocks are joined by a powerline
+# arrow drawn in the previous block's colour on this block's background.
+output=""; previous_block_colour=""
+add_block() {
+  local background="BG_$1" previous_arrow="FG_$previous_block_colour"
+  output+="${!background}"
+  [ -n "$previous_block_colour" ] && output+="${!previous_arrow}${BLOCK_ARROW}"
+  output+="$2 $3 "
+  previous_block_colour="$1"
+}
 
 add_block ACCENT "$FG_WHITE" "${DIR_ICON} ${BOLD}${dir_name}${NOT_BOLD}"
 [ -n "$branch" ] && add_block SURFACE_1 "$FG_TEXT" "${GIT_ICON} ${branch}"
@@ -272,18 +272,6 @@ if [ "${#gauges[@]}" -gt 0 ]; then
   add_block SURFACE_3 "" "$gauge_block"
 fi
 
-output=""
-last_block=$(( ${#block_texts[@]} - 1 ))
-for (( block=0; block<=last_block; block++ )); do
-  background="BG_${block_colours[$block]}"
-  arrow_colour="FG_${block_colours[$block]}"
-  output+="${!background}${block_inks[$block]} ${block_texts[$block]} "
-  if [ "$block" -lt "$last_block" ]; then
-    next_background="BG_${block_colours[$((block + 1))]}"
-    output+="${!next_background}${!arrow_colour}${BLOCK_ARROW}"
-  else
-    output+="${RESET}${!arrow_colour}${BLOCK_ARROW}${RESET}"
-  fi
-done
-
-printf '%s\n' "$output"
+# Close the line with the last block's arrow on the terminal's own background.
+last_arrow="FG_$previous_block_colour"
+printf '%s%s%s%s\n' "$output" "$RESET" "${!last_arrow}${BLOCK_ARROW}" "$RESET"
