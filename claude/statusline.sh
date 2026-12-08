@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
-# Claude Code status line - Monokai Pro edition
+# Claude Code status line - Merino Dark edition (Rex's theme, the GitHub Dark palette)
 #
-# Segments (in order): working dir | git branch | model | context gauge | 5h window gauge | commits per day
+# Powerline blocks, left to right: directory | git branch | model | gauges, where the
+# gauges are context window, 5-hour rate limit, and your commits per day.
+#
+# Colour design: neutral greys carry the hierarchy, with the blocks stepping down into
+# the background. One accent, Merino blue, marks the directory. Anything else that is
+# coloured is telling you something: a gauge stays grey until it needs you (amber at
+# 50%+, red at 80%+), and commits use GitHub's contribution-graph greens.
+#
 # Reads the status line JSON from stdin. Requires: bash, jq, git, awk.
-# Runs on every refresh, so it avoids subshells: helpers set variables, and each
-# drawn segment is a single awk call.
+# Runs on every refresh, so it avoids subshells: helpers set variables instead.
 
 IFS= read -r -d '' input
 
@@ -13,7 +19,7 @@ barista_bridge=~/Projects/barista/hooks/status_bridge.py
 [ -f "$barista_bridge" ] && { printf '%s' "$input" | BARISTA_CLAUDE_PID=$PPID python3 "$barista_bridge" >/dev/null 2>&1 & }
 
 GAUGE_CELLS=10             # width of each braille meter, in cells
-SPARK_DAYS=7               # days shown in the commits-per-day segment
+SPARK_DAYS=7               # days shown in the commits-per-day chart
 
 # ---- Colour depth -----------------------------------------------------------
 # Truecolour gives the exact palette; flip USE_TRUECOLOR=0 to force the 256-colour palette.
@@ -24,112 +30,67 @@ case "$COLORTERM" in
 esac
 
 RESET=$'\033[0m'
-DIM=$'\033[2m'
 BOLD=$'\033[1m'
+NOT_BOLD=$'\033[22m'
 
-# set_foreground NAME R G B C256 -> stores the foreground SGR in NAME
-# (truecolour, or the 256-colour index if not).
-set_foreground() {
+# define_colour NAME R G B C256 -> sets FG_NAME and BG_NAME to the foreground and
+# background SGR for that colour (truecolour, or the 256-colour index if not).
+define_colour() {
   if [ "$USE_TRUECOLOR" = 1 ]; then
-    printf -v "$1" '\033[38;2;%d;%d;%dm' "$2" "$3" "$4"
+    printf -v "FG_$1" '\033[38;2;%d;%d;%dm' "$2" "$3" "$4"
+    printf -v "BG_$1" '\033[48;2;%d;%d;%dm' "$2" "$3" "$4"
   else
-    printf -v "$1" '\033[38;5;%dm' "$5"
+    printf -v "FG_$1" '\033[38;5;%dm' "$5"
+    printf -v "BG_$1" '\033[48;5;%dm' "$5"
   fi
 }
 
-# ---- Monokai Pro palette ---------------------------------------------------
-set_foreground CYAN    120 220 232  117   # working directory
-set_foreground GREEN   169 220 118  150   # low usage (256-colour gauges)
-set_foreground AMBER   255 216 102  221   # mid usage (256-colour gauges)
-set_foreground RED     255  97 136  204   # high usage (256-colour gauges)
-set_foreground PURPLE  171 157 242  141   # model
-set_foreground GIT_FG  120 190 130  108   # git branch - softer sage, easier on the eye
-set_foreground SEPC    114 112 114  243   # separator
-
-# Gradient stops: "r0 g0 b0  r1 g1 b1  r2 g2 b2" (low / mid / high).
-GRADIENT_CONTEXT="120 220 232  171 157 242  255 97 136"   # cyan -> purple -> red
-GRADIENT_USAGE="169 220 118  255 216 102  255 97 136"     # green -> yellow -> red
-GRADIENT_SYNTHWAVE="170 95 255   255 70 180  255 155 70"  # electric violet -> hot pink -> sunset orange
+# ---- Merino Dark palette ----------------------------------------------------
+define_colour ACCENT     47 129 247   33   # #2f81f7 Merino's accent: the directory block
+define_colour SURFACE_1  48  54  61  237   # #30363d branch block
+define_colour SURFACE_2  33  38  45  235   # #21262d model block
+define_colour SURFACE_3  22  27  34  234   # #161b22 gauges block
+define_colour CANVAS     13  17  23  233   # #0d1117 the background: empty meter cells are cut out to it
+define_colour WHITE     255 255 255  231   # text on the accent
+define_colour TEXT      230 237 243  255   # #e6edf3 primary text
+define_colour MUTED     139 148 158  246   # #8b949e secondary text
+define_colour SUBTLE    110 118 129  243   # #6e7681 labels
+define_colour CALM      177 186 196  250   # #b1bac4 a gauge that's fine
+define_colour WARNING   210 153  34  178   # #d29922 a gauge at 50%+
+define_colour DANGER    248  81  73  203   # #f85149 a gauge at 80%+
+define_colour SUCCESS    63 185  80   71   # #3fb950 commits trending up
+# GitHub's contribution-graph greens, shifted up a step so the quietest days still
+# read at braille size. Level 0 is a day with no commits.
+define_colour COMMITS_0  48  54  61  237
+define_colour COMMITS_1   0 109  50   22
+define_colour COMMITS_2  38 166  65   34
+define_colour COMMITS_3  57 211  83   77
+define_colour COMMITS_4 126 231 135  120
 
 # ---- Glyphs -----------------------------------------------------------------
 # Braille meter cell, all 8 dots (literal UTF-8 so it works on macOS bash 3.2).
-# Filled and empty cells are the same glyph; the empty track is drawn dim.
 BRAILLE_CELL='⣿'
 
-# Icons. Nerd Font versions need a patched font, which iTerm isn't set up with,
-# so iTerm gets plain Unicode instead of tofu boxes.
+# Icons and the powerline arrow need a Nerd Font, which iTerm isn't set up with, so
+# iTerm gets plain Unicode icons and blocks that butt up against each other.
 USE_NERD_FONT=1
 [ "$TERM_PROGRAM" = "iTerm.app" ] && USE_NERD_FONT=0
 if [ "$USE_NERD_FONT" = 1 ]; then
+  DIR_ICON=$'\xef\x81\xbb'     # U+F07B nf-fa-folder
   GIT_ICON=$'\xee\x9c\xa5'     # U+E725 nf-dev-git_branch
   MODEL_ICON=$'\xef\x8b\x9b'   # U+F2DB nf-fa-microchip
+  BLOCK_ARROW=$'\xee\x82\xb0'  # U+E0B0 powerline arrow
 else
+  DIR_ICON='▸'                 # U+25B8
   GIT_ICON='⎇'                 # U+2387
   MODEL_ICON='⬢'               # U+2B22
+  BLOCK_ARROW=''
 fi
-
-# ---- Shared awk helpers, prepended to each awk program ------------------------
-AWK_HELPERS='
-# Truecolour SGR for a fraction (0-1) along a three-stop gradient string.
-function gradient_sgr(fraction, stops,    c, t, r, g, b) {
-  split(stops, c)
-  if (fraction < 0) fraction = 0
-  if (fraction > 1) fraction = 1
-  if (fraction < 0.5) { t = fraction / 0.5;         r = c[1] + (c[4] - c[1]) * t; g = c[2] + (c[5] - c[2]) * t; b = c[3] + (c[6] - c[3]) * t }
-  else                { t = (fraction - 0.5) / 0.5; r = c[4] + (c[7] - c[4]) * t; g = c[5] + (c[8] - c[5]) * t; b = c[6] + (c[9] - c[6]) * t }
-  return sprintf("\033[38;2;%d;%d;%dm", r, g, b)
-}
-
-# Compact token count, matching /context (e.g. 74000 -> 74k, 1200 -> 1.2k).
-function format_tokens(count,    text) {
-  if (count >= 1000000)   { text = sprintf("%.1f", count / 1000000); sub(/\.0$/, "", text); return text "m" }
-  else if (count >= 1000) { text = sprintf("%.1f", count / 1000);    sub(/\.0$/, "", text); return text "k" }
-  return sprintf("%d", count)
-}
-'
-
-# gauge_segment LABEL PERCENT GRADIENT [TOKENS] -> stores the segment in gauge_text.
-# Draws the dim label, a braille meter and the value: TOKENS when positive (e.g. 74k),
-# otherwise the percentage. A fresh session reports 0 tokens, and a bare "0" reads as
-# broken, whereas "0%" reads as a real (empty) measurement.
-# Truecolour: each filled cell fades along the gradient by its position (btop-style),
-# so the leading edge's colour signals how full it is; the track is a dim rail.
-# 256-colour: one threshold colour (green / amber / red at 50 / 80) for meter and value.
-gauge_segment() {
-  gauge_text=$(awk -v label="$1" -v percent="$2" -v stops="$3" -v tokens="${4:-0}" \
-      -v cells="$GAUGE_CELLS" -v cell="$BRAILLE_CELL" -v truecolor="$USE_TRUECOLOR" \
-      -v green="$GREEN" -v amber="$AMBER" -v red="$RED" -v reset="$RESET" -v dim="$DIM" \
-      "$AWK_HELPERS"'
-    BEGIN {
-      fill_percent = percent
-      if (fill_percent < 0) fill_percent = 0
-      if (fill_percent > 100) fill_percent = 100
-      printf "%s%s%s ", dim, label, reset
-      if (truecolor == 1) {
-        filled = int(fill_percent / 100 * cells + 0.5)
-        for (i = 0; i < cells; i++) {
-          if (i < filled) printf "%s%s", gradient_sgr((cells > 1) ? i / (cells - 1) : 0, stops), cell
-          else            printf "\033[38;2;64;62;65m%s", cell
-        }
-        value_colour = gradient_sgr(percent / 100, stops)
-      } else {
-        filled = sprintf("%.0f", fill_percent / 100 * cells) + 0
-        value_colour = (percent >= 80) ? red : (percent >= 50) ? amber : green
-        printf "%s", value_colour
-        for (i = 0; i < cells; i++) {
-          if (i == filled) printf "%s%s", reset, dim
-          printf "%s", cell
-        }
-      }
-      value = (tokens + 0 > 0) ? format_tokens(tokens) : percent "%"
-      printf "%s %s%s%s", reset, value_colour, value, reset
-    }')
-}
 
 # ---- Parse all fields in a single jq pass -----------------------------------
 # Joined on ASCII Unit Separator (0x1f), NOT tab: tab is IFS-whitespace, so read
 # would collapse empty fields (null values) and shift every var left.
-# The last field is the commit segment's days, oldest first, as local calendar
+# The last field is the commit chart's days, oldest first, as local calendar
 # dates; stepping the day field at noon and letting mktime normalise it keeps
 # month ends and DST changes right.
 IFS=$'\x1f' read -r cwd model ctx_used ctx_rem ctx_tok ctx_size win_used days < <(
@@ -149,66 +110,89 @@ IFS=$'\x1f' read -r cwd model ctx_used ctx_rem ctx_tok ctx_size win_used days < 
 )
 [ -z "$cwd" ] && cwd="$PWD"
 
-# ---- 1. Working directory (shortened) ---------------------------------------
-dir_display="$cwd"
-case "$dir_display" in
-  "$HOME") dir_display="~" ;;
-  "$HOME"/*) dir_display="~${dir_display#"$HOME"}" ;;
+# ---- Directory: the current folder's name only ------------------------------
+case "$cwd" in
+  "$HOME") dir_name="~" ;;
+  /) dir_name="/" ;;
+  *) dir_name="${cwd##*/}" ;;
 esac
 
-IFS='/' read -r -a dir_parts <<< "$dir_display"
-part_count=${#dir_parts[@]}
-if [ "$part_count" -gt 3 ]; then
-  dir_display=".../${dir_parts[$((part_count-2))]}/${dir_parts[$((part_count-1))]}"
-fi
-
-# Dim the parent path, brighten (+bold) the current dir so the eye lands on it.
-leaf="${dir_display##*/}"
-parent="${dir_display%/*}"
-if [ "$parent" = "$dir_display" ]; then
-  dir_segment="${CYAN}${BOLD}${dir_display}${RESET}"                                   # no slash - all leaf
-else
-  dir_segment="${DIM}${CYAN}${parent}/${RESET}${CYAN}${BOLD}${leaf}${RESET}"
-fi
-
-# ---- 2. Git branch (name only) ----------------------------------------------
+# ---- Git branch (name only) ----------------------------------------------
 # symbolic-ref reads .git/HEAD directly - no worktree scan, so it stays fast even
 # in huge repos. Detached HEAD falls back to a short SHA; empty if not a repo.
-git_segment=""
 branch=$(git -C "$cwd" --no-optional-locks symbolic-ref --quiet --short HEAD 2>/dev/null)
 [ -z "$branch" ] && branch=$(git -C "$cwd" --no-optional-locks rev-parse --short HEAD 2>/dev/null)
-[ -n "$branch" ] && git_segment="${GIT_FG}${GIT_ICON} ${branch}${RESET}"
 
-# ---- 3. Model display name (drop the parenthetical, e.g. "(1M context)") ----
+# ---- Model display name (drop the parenthetical, e.g. "(1M context)") ----
 model="${model% (*}"
-model_segment=""
-[ -n "$model" ] && model_segment="${PURPLE}${MODEL_ICON} ${model}${RESET}"
 
-# ---- 4. Context window usage gauge ------------------------------------------
-# Prefer used_percentage; fall back to 100-remaining, then to tokens/size.
+# ---- Gauges -------------------------------------------------------------------
+# gauge_segment LABEL PERCENT VALUE -> stores the gauge in gauge_text.
+# The whole fill is one colour: calm grey while fine, amber at 50%+, red at 80%+.
+# Empty cells are cut out in the background colour. The value is primary text
+# while fine, and takes the warning colour once it isn't.
+gauge_segment() {
+  local label="$1" percent="$2" value="$3" state_colour value_colour filled cell
+  [ "$percent" -lt 0 ] && percent=0
+  [ "$percent" -gt 100 ] && percent=100
+  if [ "$percent" -ge 80 ]; then state_colour="$FG_DANGER"
+  elif [ "$percent" -ge 50 ]; then state_colour="$FG_WARNING"
+  else state_colour="$FG_CALM"; fi
+  value_colour="$state_colour"
+  [ "$percent" -lt 50 ] && value_colour="$FG_TEXT"
+  filled=$(( (percent * GAUGE_CELLS + 50) / 100 ))
+  gauge_text="${FG_SUBTLE}${label} ${state_colour}"
+  for (( cell=0; cell<GAUGE_CELLS; cell++ )); do
+    [ "$cell" -eq "$filled" ] && gauge_text+="$FG_CANVAS"
+    gauge_text+="$BRAILLE_CELL"
+  done
+  gauge_text+=" ${value_colour}${value}"
+}
+
+# Compact token count, matching /context (e.g. 74321 -> 74.3k, 74000 -> 74k).
+# format_tokens COUNT -> stores it in token_text.
+format_tokens() {
+  local count="$1" unit="" divisor=1 tenths
+  if [ "$count" -ge 1000000 ]; then unit="m"; divisor=1000000
+  elif [ "$count" -ge 1000 ]; then unit="k"; divisor=1000; fi
+  if [ -z "$unit" ]; then token_text="$count"; return; fi
+  tenths=$(( (count * 10 + divisor / 2) / divisor ))
+  token_text="$(( tenths / 10 ))"
+  [ $(( tenths % 10 )) -ne 0 ] && token_text+=".$(( tenths % 10 ))"
+  token_text+="$unit"
+}
+
+gauges=()
+
+# Context window. Prefer used_percentage; fall back to 100-remaining, then to tokens/size.
 if [ -z "$ctx_used" ] && [ -n "$ctx_rem" ]; then
   ctx_used=$(awk -v r="$ctx_rem" 'BEGIN{printf "%.0f", 100 - r}')
 fi
 if [ -z "$ctx_used" ] && [ -n "$ctx_tok" ] && [ -n "$ctx_size" ]; then
   ctx_used=$(awk -v u="$ctx_tok" -v s="$ctx_size" 'BEGIN{ if (s+0>0) printf "%.0f", u/s*100 }')
 fi
-
-context_segment=""
 if [ -n "$ctx_used" ]; then
   printf -v ctx_used '%.0f' "$ctx_used"
-  gauge_segment CTX "$ctx_used" "$GRADIENT_CONTEXT" "$ctx_tok"
-  context_segment="$gauge_text"
+  # Label with total tokens used (e.g. 74k). Fall back to a percentage when the
+  # count isn't positive yet - a fresh session reports 0 tokens, and a bare "0"
+  # reads as broken, whereas "0%" reads as a real (empty) measurement.
+  if [ -n "$ctx_tok" ] && [ "$ctx_tok" -gt 0 ] 2>/dev/null; then
+    format_tokens "$ctx_tok"
+  else
+    token_text="${ctx_used}%"
+  fi
+  gauge_segment ctx "$ctx_used" "$token_text"
+  gauges+=("$gauge_text")
 fi
 
-# ---- 5. 5-hour rate-limit window usage gauge --------------------------------
-window_segment=""
+# 5-hour rate-limit window.
 if [ -n "$win_used" ]; then
   printf -v win_used '%.0f' "$win_used"
-  gauge_segment 5H "$win_used" "$GRADIENT_USAGE"
-  window_segment="$gauge_text"
+  gauge_segment 5h "$win_used" "${win_used}%"
+  gauges+=("$gauge_text")
 fi
 
-# ---- 6. Commits per day -----------------------------------------------------
+# ---- Commits per day -----------------------------------------------------
 # Your pushed, non-merge commits, one count per day for the last SPARK_DAYS days,
 # oldest first (today last), scaled to the busiest day. Counts every repo by default;
 # set STATUSLINE_COMMITS_ORG (e.g. in ~/.claude/settings.json "env") to limit it to
@@ -221,7 +205,6 @@ fi
 # refreshes in the background every 10 min; renders only read it.
 SPARK_ORG="${STATUSLINE_COMMITS_ORG:-}"
 SPARK_REPOS="${STATUSLINE_COMMITS_REPOS:-$HOME/Projects}"
-commits_segment=""
 cache_dir="${TMPDIR:-/tmp}/claude-statusline"
 cache_file="$cache_dir/commits-${SPARK_ORG:-all}"
 
@@ -247,14 +230,17 @@ if [ -z "$(find "$cache_file" -mmin -10 2>/dev/null)" ]; then
 fi
 
 # Count the cache's commits per day, then draw each day as a braille bar (4 heights,
-# scaled to the busiest day) and its count, coloured along the synthwave gradient;
-# zero days sit dim. Today's count is bold, followed by a trend arrow: today vs the
-# average of the previous days.
-daily=$(awk -v days="$days" -v stops="$GRADIENT_SYNTHWAVE" -v truecolor="$USE_TRUECOLOR" "$AWK_HELPERS"'
+# scaled to the busiest day) in its contribution green, a space between days.
+# Today's count follows in bold, then a trend arrow: today vs the average of the
+# previous days. Only "up" is coloured; a quieter day isn't a problem.
+commits_chart=$(awk -v days="$days" \
+    -v level_colours="$FG_COMMITS_0|$FG_COMMITS_1|$FG_COMMITS_2|$FG_COMMITS_3|$FG_COMMITS_4" \
+    -v today_style="$FG_TEXT$BOLD" -v not_bold="$NOT_BOLD" -v up="${FG_SUCCESS}▲" -v down="${FG_SUBTLE}▼" '
   { commits_on[$2]++ }
   END {
     k = split(days, day, " ")
-    split("⣀ ⣤ ⣶ ⣿", glyph, " ")
+    split(level_colours, colour, "|")
+    split("⣀ ⣀ ⣤ ⣶ ⣿", glyph, " ")
     max = 0; previous_total = 0
     for (i = 1; i <= k; i++) {
       n[i] = commits_on[day[i]] + 0
@@ -262,35 +248,42 @@ daily=$(awk -v days="$days" -v stops="$GRADIENT_SYNTHWAVE" -v truecolor="$USE_TR
       if (i < k) previous_total += n[i]
     }
     for (i = 1; i <= k; i++) {
-      if (i > 1) printf " "
-      bold = (i == k) ? "\033[1m" : ""
-      if (n[i] == 0) {
-        if (truecolor == 1) printf "\033[38;2;100;98;101m%s\033[0m\033[2m%s0\033[0m", glyph[1], bold
-        else                printf "\033[38;5;241m%s\033[0m\033[2m%s0\033[0m", glyph[1], bold
-        continue
-      }
-      level = int((n[i] * 4 + max - 1) / max)
-      if (truecolor == 1) printf "%s%s\033[0m%s%d\033[0m", gradient_sgr(n[i] / max, stops), glyph[level], bold, n[i]
-      else                printf "\033[38;5;97m%s\033[0m%s%d\033[0m", glyph[level], bold, n[i]
+      level = (n[i] == 0) ? 0 : int((n[i] * 4 + max - 1) / max)
+      printf "%s%s%s", (i > 1) ? " " : "", colour[level + 1], glyph[level + 1]
     }
-    if (k > 1) {
-      if (n[k] * (k - 1) >= previous_total) printf " \033[38;2;169;220;118m▲\033[0m"
-      else                                  printf " \033[38;2;255;97;136m▼\033[0m"
-    }
+    printf "  %s%d%s ", today_style, n[k], not_bold
+    printf "%s", (n[k] * (k - 1) >= previous_total) ? up : down
   }' "$cache_file" 2>/dev/null)
+[ -n "$commits_chart" ] && gauges+=("${FG_SUBTLE}${SPARK_DAYS}d ${commits_chart}")
 
-if [ -n "$daily" ]; then
-  # Superscript day-count label (7 -> ⁷ᴰ), quieter than the numbers it labels.
-  supers=(⁰ ¹ ² ³ ⁴ ⁵ ⁶ ⁷ ⁸ ⁹); spark_label=""
-  for (( i=0; i<${#SPARK_DAYS}; i++ )); do spark_label="$spark_label${supers[${SPARK_DAYS:$i:1}]}"; done
-  commits_segment="${DIM}${spark_label}ᴰ${RESET} ${daily}"
+# ---- Assemble the blocks ------------------------------------------------------
+# Each block is a background colour name, an ink and its text. Blocks are joined by
+# a powerline arrow drawn in the left block's colour on the right block's background.
+block_colours=(); block_inks=(); block_texts=()
+add_block() { block_colours+=("$1"); block_inks+=("$2"); block_texts+=("$3"); }
+
+add_block ACCENT "$FG_WHITE" "${DIR_ICON} ${BOLD}${dir_name}${NOT_BOLD}"
+[ -n "$branch" ] && add_block SURFACE_1 "$FG_TEXT" "${GIT_ICON} ${branch}"
+[ -n "$model" ] && add_block SURFACE_2 "$FG_MUTED" "${MODEL_ICON} ${model}"
+if [ "${#gauges[@]}" -gt 0 ]; then
+  gauge_divider=" ${FG_SURFACE_1}│ "
+  gauge_block="${gauges[0]}"
+  for gauge in "${gauges[@]:1}"; do gauge_block+="${gauge_divider}${gauge}"; done
+  add_block SURFACE_3 "" "$gauge_block"
 fi
 
-# ---- Assemble ---------------------------------------------------------------
-sep="${DIM}${SEPC} ╱ ${RESET}"
-output="$dir_segment"
-for segment in "$git_segment" "$model_segment" "$context_segment" "$window_segment" "$commits_segment"; do
-  [ -n "$segment" ] && output="${output}${sep}${segment}"
+output=""
+last_block=$(( ${#block_texts[@]} - 1 ))
+for (( block=0; block<=last_block; block++ )); do
+  background="BG_${block_colours[$block]}"
+  arrow_colour="FG_${block_colours[$block]}"
+  output+="${!background}${block_inks[$block]} ${block_texts[$block]} "
+  if [ "$block" -lt "$last_block" ]; then
+    next_background="BG_${block_colours[$((block + 1))]}"
+    output+="${!next_background}${!arrow_colour}${BLOCK_ARROW}"
+  else
+    output+="${RESET}${!arrow_colour}${BLOCK_ARROW}${RESET}"
+  fi
 done
 
 printf '%s\n' "$output"
